@@ -67,7 +67,7 @@ def fdr_label(fdr_val: float) -> str:
     return f"ยาก ({fdr_val:.1f})"
 
 
-@st.cache_data(ttl=300)
+@st.cache_data(ttl=600)
 def fetch_fpl_core():
     boot = requests.get(f"{BASE_URL}bootstrap-static/", timeout=30).json()
     fixtures = requests.get(f"{BASE_URL}fixtures/", timeout=30).json()
@@ -194,7 +194,7 @@ def fetch_user_picks(team_id: int, gw: int):
     return [], 0.0, None
 
 
-@st.cache_data(ttl=1800)
+@st.cache_data(ttl=3600)
 def train_dual_xgboost(player_ids: tuple, pos_codes: tuple):
     rows = []
     latest_feats = {}
@@ -249,7 +249,7 @@ def train_dual_xgboost(player_ids: tuple, pos_codes: tuple):
                 "xg_r3": float(tail3["expected_goals"].mean()),
                 "xa_r3": float(tail3["expected_assists"].mean()),
             }
-            time.sleep(0.015)
+            time.sleep(0.01)
         except Exception:
             continue
 
@@ -260,11 +260,11 @@ def train_dual_xgboost(player_ids: tuple, pos_codes: tuple):
     feat_cols = ["pos_code", "was_home_num", "pts_r3", "min_ratio_r3", "bps_r3", "ict_r3", "xg_r3", "xa_r3"]
 
     pts_model = XGBRegressor(
-        n_estimators=140, max_depth=4, learning_rate=0.05,
+        n_estimators=120, max_depth=4, learning_rate=0.05,
         subsample=0.85, colsample_bytree=0.85, random_state=42,
     )
     min_model = XGBRegressor(
-        n_estimators=120, max_depth=4, learning_rate=0.05,
+        n_estimators=100, max_depth=4, learning_rate=0.05,
         subsample=0.85, colsample_bytree=0.85, random_state=42,
     )
 
@@ -291,6 +291,7 @@ def score_players(
     min_chance: float,
     play_style: str,
     diff_strength: float,
+    budget_utilization_weight: float = 0.04,
 ) -> pd.DataFrame:
     out = df.copy()
     out["next_fdr"] = out["team"].map(lambda t: fix_map[t]["next_fdr"])
@@ -306,7 +307,7 @@ def score_players(
     out["xgb_pts_1gw"] = out["id"].map(pts_preds).fillna(out["ep_next_num"])
     out["xgb_min_ratio"] = out["id"].map(min_preds).fillna(out["chance"])
 
-    effective_play_prob = np.clip(out["chance"] * (0.60 + 0.40 * out["xgb_min_ratio"]), 0.0, 1.0)
+    effective_play_prob = np.clip(out["chance"] * (0.65 + 0.35 * out["xgb_min_ratio"]), 0.0, 1.0)
     out["play_prob_pct"] = np.round(effective_play_prob * 100.0, 0).astype(int)
 
     next_fdr_mult = np.clip(1.0 + (3.0 - out["next_fdr"]) * 0.12 * w_fdr, 0.65, 1.40)
@@ -314,7 +315,7 @@ def score_players(
     base_1gw = (
         w_ml * out["xgb_pts_1gw"]
         + w_ep * out["ep_next_num"]
-        + w_form * (out["form_num"] * 0.65 + out["ppg_num"] * 0.35)
+        + w_form * (out["form_num"] * 0.60 + out["ppg_num"] * 0.40)
     ) / denom
 
     raw_1gw = base_1gw * next_fdr_mult * np.where(out["next_gw_count"] > 0, out["next_gw_count"], 0.0)
@@ -339,15 +340,19 @@ def score_players(
     cap_share_est = np.clip((out["expected_pts"] / max_x) ** 3, 0.0, 1.0) * 0.45
     out["est_eo_pct"] = out["ownership"] * (1.0 + cap_share_est)
 
+    cost_scale = np.clip((out["cost"] - 4.0) / 8.0, 0.0, 1.5)
     own_norm = np.clip(out["ownership"] / 100.0, 0.0, 1.0)
-    if play_style == "เน้นปลอดภัย (ตัวฮิต/กันแต้มหลุด)":
-        out["opt_score"] = out["expected_pts"] * (1.0 + diff_strength * own_norm * 0.25)
-    elif play_style == "เน้นฉีกแซง (ตัวคนถือน้อย/ลุ้นแซง)":
-        out["opt_score"] = out["expected_pts"] * (1.0 + diff_strength * (1.0 - own_norm) * 0.25)
-    else:
-        out["opt_score"] = out["expected_pts"]
+    base_opt = out["expected_pts"] * (1.0 + budget_utilization_weight * cost_scale)
 
-    out["captain_score"] = out["opt_score"] * np.where(effective_play_prob >= 0.70, 1.0, 0.60)
+    if play_style == "เน้นปลอดภัย (ตัวฮิต/กันแต้มหลุด)":
+        out["opt_score"] = base_opt * (1.0 + diff_strength * own_norm * 0.25)
+    elif play_style == "เน้นฉีกแซง (ตัวคนถือน้อย/ลุ้นแซง)":
+        out["opt_score"] = base_opt * (1.0 + diff_strength * (1.0 - own_norm) * 0.25)
+    else:
+        out["opt_score"] = base_opt
+
+    ceiling_boost = 1.0 + 0.15 * np.clip(out["expected_pts"] / max_x, 0.0, 1.0)
+    out["captain_score"] = out["next_xpts"] * ceiling_boost * np.where(effective_play_prob >= 0.75, 1.0, 0.55)
     return out
 
 
@@ -356,6 +361,7 @@ def optimize_squad(
     budget: float = 100.0,
     max_per_team: int = 3,
     bench_boost: bool = False,
+    min_bench_prob: float = 0.50,
     owned_ids: set | None = None,
     free_transfers: int = 1,
     hit_cost: float = 4.0,
@@ -365,6 +371,7 @@ def optimize_squad(
     n = len(d)
     score = d["opt_score"].to_numpy()
     costs = d["cost"].to_numpy()
+    play_prob = (d["play_prob_pct"].to_numpy() / 100.0)
 
     use_transfer_model = owned_ids is not None and len(owned_ids) == 15
     if use_transfer_model:
@@ -443,6 +450,14 @@ def optimize_squad(
     rows.append(r_cap)
     lbs.append(1.0)
     ubs.append(1.0)
+
+    if not bench_boost and min_bench_prob > 0:
+        r_bench_prob = np.zeros(total_vars)
+        r_bench_prob[0:n] = play_prob
+        r_bench_prob[n : 2 * n] = -play_prob
+        rows.append(r_bench_prob)
+        lbs.append(float(min_bench_prob * 4.0))
+        ubs.append(np.inf)
 
     if use_transfer_model:
         r_tr = np.zeros(total_vars)
@@ -734,13 +749,15 @@ with st.sidebar:
 
     with st.expander("ตั้งค่าขั้นสูง (น้ำหนักคะแนน & AI)"):
         use_xgb = st.checkbox("ใช้โมเดล AI ทำนายคะแนนและนาทีลงสนาม", value=True)
-        train_top_n = st.slider("จำนวนนักเตะหลักที่นำมาเทรน AI", 40, 180, 90, 10)
+        train_top_n = st.slider("จำนวนนักเตะหลักที่นำมาเทรน AI", 40, 140, 60, 10)
+        budget_util_w = st.slider("น้ำหนักความคุ้มค่าการใช้งบ", 0.0, 0.15, 0.04, 0.01)
+        min_bench_prob = st.slider("โอกาสลงสนามขั้นต่ำของตัวสำรอง", 0.0, 1.0, 0.50, 0.05)
         diff_strength = st.slider("ระดับความเข้มของสไตล์ปลอดภัย/ฉีกแซง", 0.0, 1.5, 0.6, 0.1)
         w_ml = st.slider("น้ำหนัก AI", 0.0, 2.0, 1.1, 0.1)
-        w_ep = st.slider("น้ำหนักแต้มคาดหวังจาก FPL", 0.0, 2.0, 0.8, 0.1)
+        w_ep = st.slider("น้ำหนักแต้มคาดหวังจาก FPL", 0.0, 2.0, 0.9, 0.1)
         w_form = st.slider("น้ำหนักฟอร์มล่าสุด", 0.0, 2.0, 0.5, 0.1)
         w_fdr = st.slider("น้ำหนักความยากคู่แข่ง", 0.0, 2.0, 1.0, 0.1)
-        min_chance = st.slider("โอกาสลงสนามขั้นต่ำ", 0.0, 1.0, 0.5, 0.05)
+        min_chance = st.slider("โอกาสลงสนามขั้นต่ำ", 0.0, 1.0, 0.60, 0.05)
         max_per_team = st.selectbox("สูงสุดต่อสโมสร", [2, 3, 4], index=1)
 
 # --- โหลดข้อมูล ---
@@ -777,6 +794,7 @@ scored_df = score_players(
     min_chance=min_chance,
     play_style=play_style,
     diff_strength=diff_strength,
+    budget_utilization_weight=budget_util_w,
 )
 
 owned_ids = None
@@ -803,6 +821,7 @@ opt_raw = optimize_squad(
     budget=effective_budget,
     max_per_team=max_per_team,
     bench_boost=bench_boost,
+    min_bench_prob=min_bench_prob,
     owned_ids=owned_ids,
     free_transfers=int(free_transfers),
     hit_cost=4.0,
