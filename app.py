@@ -780,7 +780,9 @@ if use_xgb:
         )
 
 fix_map = build_multi_gw_fixture_map(fixtures, team_short, next_gw, horizon, max_gw)
-pool_df = raw_df[raw_df["status"].isin(["a", "d", "u"])].copy()
+pool_df = raw_df[
+    (raw_df["status"] == "a") | ((raw_df["status"] == "d") & (raw_df["chance"] >= min_chance))
+].copy()
 scored_df = score_players(
     pool_df,
     fix_map=fix_map,
